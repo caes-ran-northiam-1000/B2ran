@@ -1,0 +1,3 @@
+PySide6>=6.7
+# Optional: keyring>=24 for OS keychain storage
+# Optional: markdown-it-py>=3 for richer HTML preview rendering
