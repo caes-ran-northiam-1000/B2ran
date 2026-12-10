@@ -1,4 +1,4 @@
-"""Compatibility imports for earlier Manas Notes prototypes."""
+"""Compatibility imports for earlier B2ran editor prototypes."""
 from manas_notes.models import Note, Snapshot, Comment, TEMPLATES
 from manas_notes.store import LocalStore, StoreError, ConflictError
 from manas_notes.workspace import NotesWorkspace

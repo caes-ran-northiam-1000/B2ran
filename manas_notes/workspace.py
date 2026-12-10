@@ -4,20 +4,28 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QProcess, QPointF, QRectF
+from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QProcess, QPointF, QRectF, QUrl, QEasingCurve
 from PySide6.QtGui import (QAction, QKeySequence, QTextCursor, QTextCharFormat, QTextBlockFormat, QTextListFormat, QFont, QColor, QLinearGradient, QPainter, QTextDocument, QPainterPath, QPen)
-from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLineEdit, QListWidget,
-    QListWidgetItem, QTextEdit, QLabel, QPushButton, QSplitter, QMessageBox, QFrame, QScrollBar,
-    QInputDialog, QFileDialog, QToolBar, QMenu, QDialog, QTextBrowser, QDialogButtonBox, QToolButton,
+from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLineEdit,
+    QTextEdit, QSplitter, QMessageBox, QFrame, QScrollBar,
+    QInputDialog, QFileDialog, QToolBar, QMenu, QDialog, QTextBrowser, QToolButton,
     QPlainTextEdit, QSizePolicy, QGraphicsDropShadowEffect)
+from styles.SquircleLabel import SquircleLabel as QLabel
+from PySide6.QtWebEngineCore import QWebEngineSettings
+from PySide6.QtWebEngineWidgets import QWebEngineView
 from .popups import SquircleMenu
 from .models import Note, TEMPLATES, new_id
 from .store import LocalStore, ConflictError, StoreError
-from .search import search_notes
 from .body import word_count, reading_minutes, headings
 from .links import backlinks, outgoing
 from .export import export_note, import_files
 from .commands import COMMANDS
+from .math_canvas import ASSET_DIR, canvas_shell, render_markdown
+from styles.hover_click_animation import SquircleButton, Tween
+from styles.squircle_dropdown import SquircleTheme
+from components.notesidepanel import ActionId, Density, NoteSidePanel, PanelOptions, Scope, ScopeKind
+from components.notesidepanel.features import install_all
+from .sidepanel_provider import B2ranNoteProvider
 
 def _composer_mic_glyph(painter: QPainter, rect: QRectF, color: QColor):
     cx, cy = rect.center().x(), rect.center().y()
@@ -64,6 +72,8 @@ class ComposerIconButton(QToolButton):
     def __init__(self, glyph, parent=None, size=38, accessible_name=""):
         super().__init__(parent)
         self._glyph = glyph
+        self._hover_anim = Tween(self, self.update)
+        self._press_anim = Tween(self, self.update)
         self.setFixedSize(size, size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -74,14 +84,39 @@ class ComposerIconButton(QToolButton):
         self._glyph = glyph
         self.update()
 
+    def enterEvent(self, event):
+        self._hover_anim.to(1.0, 140)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover_anim.to(0.0, 200)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self._press_anim.to(1.0, 80)
+
+    def mouseReleaseEvent(self, event):
+        self._press_anim.to(0.0, 260, QEasingCurve.OutBack)
+        super().mouseReleaseEvent(event)
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(2, 2, -2, -2)
         palette = self.palette()
-        if self.underMouse() and self.isEnabled():
+        hover = self._hover_anim.value if self.isEnabled() else 0.0
+        press = self._press_anim.value
+        center = rect.center()
+        painter.translate(center)
+        painter.scale(1.0 - 0.045 * press, 1.0 - 0.045 * press)
+        painter.translate(-center.x(), -center.y())
+        if hover > 0:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(palette.color(QPalette.ColorRole.AlternateBase))
+            color = QColor(palette.color(QPalette.ColorRole.AlternateBase))
+            color.setAlpha(int(100 * hover))
+            painter.setBrush(color)
             painter.drawEllipse(rect)
         color = palette.color(
             QPalette.ColorRole.Text if self.isEnabled() else QPalette.ColorRole.Mid
@@ -232,29 +267,95 @@ class NotesWorkspace(QWidget):
     def __init__(self, store: LocalStore | None = None, parent=None):
         super().__init__(parent); self.store = store or LocalStore(); self.notes: list[Note] = []
         self.current: Note | None = None; self._loading = False; self._dirty = False
+        self._scrollbar_controller = None
+        self._button_theme = SquircleTheme.light()
         self._timer = QTimer(self); self._timer.setSingleShot(True); self._timer.setInterval(500); self._timer.timeout.connect(self.save_current)
         self._build(); self.reload()
 
+    def set_scrollbar_controller(self, controller):
+        self._scrollbar_controller = controller
+
+    def set_button_theme(self, theme):
+        self._button_theme = theme
+        for button in self.findChildren(SquircleButton):
+            button.setTheme(theme)
+
+    def _install_dialog_scrollbars(self, dialog):
+        if self._scrollbar_controller is not None:
+            self._scrollbar_controller.apply(dialog)
+
     def _build(self):
         root = QHBoxLayout(self); root.setContentsMargins(10,10,10,10)
-        split = QSplitter(Qt.Orientation.Horizontal); root.addWidget(split)
-        left = QWidget(); ll = QVBoxLayout(left); ll.setContentsMargins(0,0,8,0)
-        top = QHBoxLayout(); title = QLabel(":: Back to Ran. !!"); title.setStyleSheet("font-weight:700; letter-spacing:1px"); top.addWidget(title); top.addStretch(); self.new_btn = QPushButton("＋ New"); self.new_btn.clicked.connect(self.new_note); top.addWidget(self.new_btn); ll.addLayout(top)
-        self.search = QLineEdit(); self.search.setPlaceholderText("Search · tag:work · title:ideas"); self.search.textChanged.connect(self.refresh_list); ll.addWidget(self.search)
-        self.list = QListWidget(); self.list.currentItemChanged.connect(self._select_item)
-        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.list.customContextMenuRequested.connect(self._show_note_context_menu)
-        self.list.itemDoubleClicked.connect(self._open_context_note)
-        ll.addWidget(self.list, 1)
-        buttons = QHBoxLayout(); self.import_btn = QPushButton("Import"); self.import_btn.clicked.connect(self.import_notes); self.trash_btn = QPushButton("Trash"); self.trash_btn.clicked.connect(self.show_trash); buttons.addWidget(self.import_btn); buttons.addWidget(self.trash_btn); ll.addLayout(buttons)
-        split.addWidget(left)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setHandleWidth(8)
+        split.setStyleSheet("""
+            QSplitter::handle:horizontal {
+                background: rgba(120, 128, 144, 48);
+                margin: 0 3px;
+                border-radius: 3px;
+            }
+            QSplitter::handle:horizontal:hover {
+                background: rgba(100, 120, 220, 150);
+            }
+        """)
+        root.addWidget(split)
+        panel_options = PanelOptions(
+            header_title="B2ran Notes", density=Density.COMFORTABLE,
+            preview_lines=2, show_tags=True, confirm_delete=True,
+            settings_key="B2ran/NoteSidePanel",
+            enabled_actions=frozenset({
+                ActionId.PIN, ActionId.RENAME, ActionId.DUPLICATE, ActionId.TAG,
+                ActionId.LOCK, ActionId.COPY_TEXT, ActionId.ARCHIVE,
+                ActionId.DELETE, ActionId.RESTORE, ActionId.DELETE_FOREVER,
+            }),
+        )
+        self.note_panel = NoteSidePanel(
+            B2ranNoteProvider(self.store), panel_options, parent=split,
+            resizable=False,
+        )
+        self.list = self.note_panel.view
+        self.search = self.note_panel.search_bar
+        self.note_panel.noteSelected.connect(self._select_panel_note)
+        self.note_panel.noteCreated.connect(self._panel_note_created)
+        self.note_panel.notesChanged.connect(lambda *_: self._panel_notes_changed())
+        self.note_panel.notesRemoved.connect(lambda *_: self._panel_notes_changed())
+        self.note_panel.noteRenamed.connect(self._panel_note_renamed)
+        self.note_panel.actionRequested.connect(self._panel_action_requested)
+        self.panel_controllers = install_all(
+            self.note_panel, undo=True, drag_drop=True, quick_look=True,
+            saved_searches=True, inline_rename=True, thumbnails=False,
+        )
+        split.addWidget(self.note_panel)
+        self.new_btn = self.note_panel.header._new
+        self.note_panel.header.newClicked.disconnect(self.note_panel.request_new_note)
+        self.new_btn.clicked.connect(self.new_note)
+        self.import_btn = SquircleButton("Import", theme=self._button_theme, parent=self)
+        self.import_btn.clicked.connect(self.import_notes)
+        self.trash_btn = SquircleButton("Trash", theme=self._button_theme, parent=self)
+        self.trash_btn.setToolTip("Show trashed notes")
+        self.trash_btn.clicked.connect(self._toggle_trash_scope)
+        self.note_panel.header.add_tool(self.import_btn)
+        self.note_panel.header.add_tool(self.trash_btn)
         right = QWidget(); rl = QVBoxLayout(right); rl.setContentsMargins(8,0,0,0)
         self.title_edit = QLineEdit(); self.title_edit.setPlaceholderText("Untitled note"); self.title_edit.setStyleSheet("font-size:22px; font-weight:600; padding:10px; border:0; background:transparent"); self.title_edit.textChanged.connect(self._changed)
         # Keep the title model field for autosave and the Floating Composer, but
         # remove its redundant visible header row to give the canvas more height.
         self.title_edit.hide()
         self._rich_mode = False
+        self._webview_preview = False
+        self._webview_markdown = ""
         bar = QToolBar(); self._toolbar = bar
+        drawer_button = SquircleButton("☰", theme=self._button_theme, parent=self)
+        drawer_button.setAccessibleName("Toggle notes drawer")
+        drawer_button.setToolTip("Hide notes drawer")
+        drawer_button.clicked.connect(self.note_panel.toggle)
+        self.note_panel.collapsedChanged.connect(
+            lambda collapsed: drawer_button.setToolTip(
+                "Show notes drawer" if collapsed else "Hide notes drawer"
+            )
+        )
+        bar.addWidget(drawer_button)
+        self.drawer_button = drawer_button
         # Keep the frequent formatting controls visible; place secondary commands
         # behind a native overflow menu so the editor toolbar stays compact.
         primary_actions = [
@@ -264,10 +365,12 @@ class NotesWorkspace(QWidget):
             ("Task", lambda: self._prefix("- [ ] ")),
             ("Link", lambda: self._wrap("[", "](url)")),
         ]
+        self._editing_actions = []
         for label, callback in primary_actions:
             action = QAction(label, self)
             action.triggered.connect(callback)
             bar.addAction(action)
+            self._editing_actions.append(action)
 
         self.overflow_menu = SquircleMenu(self)
         overflow_actions = [
@@ -286,6 +389,8 @@ class NotesWorkspace(QWidget):
             action = QAction(label, self)
             action.triggered.connect(callback)
             self.overflow_menu.addAction(action)
+            if label in {"Quote", "Code"}:
+                self._editing_actions.append(action)
 
         self.overflow_menu.addSeparator()
         self.show_stats_action = QAction("Show the Stats", self)
@@ -305,12 +410,25 @@ class NotesWorkspace(QWidget):
         rich_action.setCheckable(True)
         rich_action.setShortcut(QKeySequence("Ctrl+Shift+R"))
         rich_action.setToolTip(
-            "Toggle between raw Markdown and formatted rich text"
+            "Toggle editable formatted-text mode in the note canvas"
         )
         rich_action.toggled.connect(self.set_rich_mode)
         self.overflow_menu.addAction(rich_action)
         self._rich_mode_action = rich_action
         self.addAction(rich_action)
+
+        preview_action = QAction("Webview Preview", self)
+        preview_action.setCheckable(True)
+        preview_action.setToolTip("Show a full, read-only Markdown and KaTeX preview")
+        preview_action.toggled.connect(self.set_webview_preview)
+        self.overflow_menu.addAction(preview_action)
+        self._webview_preview_action = preview_action
+
+        math_action = QAction("Insert math…", self)
+        math_action.setToolTip("Insert a LaTeX formula using $…$ or $$…$$")
+        math_action.triggered.connect(self.insert_math)
+        self.overflow_menu.addAction(math_action)
+        self._editing_actions.append(math_action)
 
         rl.addWidget(bar)
         # A dedicated stage owns the scrolling editor and all floating overlays.
@@ -321,7 +439,7 @@ class NotesWorkspace(QWidget):
         self.editor_container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.editor_container.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.editor_container.setAutoFillBackground(False)
-        self.editor_container_layout = QVBoxLayout(self.editor_container)
+        self.editor_container_layout = QHBoxLayout(self.editor_container)
         self.editor_container_layout.setContentsMargins(0, 0, 0, 0)
         self.editor_container_layout.setSpacing(0)
 
@@ -334,7 +452,28 @@ class NotesWorkspace(QWidget):
         self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.editor.textChanged.connect(self._changed)
+        self.editor.textChanged.connect(self._queue_math_preview)
         self.editor_container_layout.addWidget(self.editor, 1)
+
+        self.math_preview = QWebEngineView(self.editor_container)
+        self.math_preview.setObjectName("mathPreview")
+        self.math_preview.setAccessibleName("Read-only KaTeX webview preview")
+        self.math_preview.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, False
+        )
+        self.math_preview.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False
+        )
+        self.math_preview.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True
+        )
+        self._math_preview_dark = False
+        self.math_preview.loadFinished.connect(self._math_preview_loaded)
+        self.math_preview.setHtml(
+            canvas_shell(), QUrl.fromLocalFile(str(ASSET_DIR.resolve()) + "/")
+        )
+        self.math_preview.hide()
+        self.editor_container_layout.addWidget(self.math_preview, 1)
         rl.addWidget(self.editor_container, 1)
 
         # A full-editor overlay layer carries only non-interactive visual effects.
@@ -366,21 +505,31 @@ class NotesWorkspace(QWidget):
         controls_layout.setContentsMargins(0, 0, 0, 0)
         controls_layout.setSpacing(30)
 
-        self.scroll_to_top_button = QToolButton(self.editor_scroll_controls)
+        self.scroll_to_top_button = SquircleButton(
+            "↑", radius=24, theme=self._button_theme,
+            parent=self.editor_scroll_controls,
+        )
         self.scroll_to_top_button.setText("↑")
         self.scroll_to_top_button.setAccessibleName("Scroll note to top")
         self.scroll_to_top_button.setToolTip("Scroll to top")
         self.scroll_to_top_button.setFixedSize(48, 48)
+        scroll_arrow_font = QFont(self.font())
+        scroll_arrow_font.setPointSize(20)
+        self.scroll_to_top_button.setFont(scroll_arrow_font)
         self.scroll_to_top_button.clicked.connect(
             lambda: self.editor.verticalScrollBar().setValue(0)
         )
         controls_layout.addWidget(self.scroll_to_top_button)
 
-        self.scroll_to_bottom_button = QToolButton(self.editor_scroll_controls)
+        self.scroll_to_bottom_button = SquircleButton(
+            "↓", radius=24, theme=self._button_theme,
+            parent=self.editor_scroll_controls,
+        )
         self.scroll_to_bottom_button.setText("↓")
         self.scroll_to_bottom_button.setAccessibleName("Scroll note to bottom")
         self.scroll_to_bottom_button.setToolTip("Scroll to bottom")
         self.scroll_to_bottom_button.setFixedSize(48, 48)
+        self.scroll_to_bottom_button.setFont(scroll_arrow_font)
         self.scroll_to_bottom_button.clicked.connect(
             self._schedule_scroll_to_visual_bottom
         )
@@ -388,19 +537,6 @@ class NotesWorkspace(QWidget):
 
         self.editor_scroll_controls.setStyleSheet("""
             QFrame#editorScrollControls { background: transparent; border: 0; }
-            QToolButton {
-                min-width: 48px; max-width: 48px;
-                min-height: 48px; max-height: 48px;
-                color: palette(text);
-                background: palette(base);
-                border: 1px solid palette(mid);
-                border-radius: 24px;
-                font-size: 20px;
-                padding: 0px;
-                margin: 0px;
-            }
-            QToolButton:hover { background: palette(alternate-base); }
-            QToolButton:pressed { background: palette(midlight); }
         """)
         self.editor_scroll_controls.adjustSize()
         self.editor_container.installEventFilter(self)
@@ -433,6 +569,7 @@ class NotesWorkspace(QWidget):
 
         self.ai_composer_title = QLabel("UNTITLED CONVERSATION")
         self.ai_composer_title.setObjectName("aiComposerTitle")
+        self.ai_composer_title.set_background(QColor(0, 0, 0, 0))
         self.ai_composer_title.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
@@ -490,6 +627,7 @@ class NotesWorkspace(QWidget):
 
         self.ai_composer_message = QLabel("")
         self.ai_composer_message.setObjectName("aiComposerMessage")
+        self.ai_composer_message.set_background(QColor(0, 0, 0, 0))
         self.ai_composer_message.setWordWrap(True)
         self.ai_composer_message.hide()
         outer_layout.addWidget(self.ai_composer_message)
@@ -525,7 +663,8 @@ class NotesWorkspace(QWidget):
         )
         self.title_edit.textChanged.connect(self._update_ai_composer_title)
         self._update_ai_composer_title(self.title_edit.text())
-        split.addWidget(right); split.setSizes([280, 900])
+        split.addWidget(right); split.setSizes([300, 880])
+        split.handle(1).setCursor(Qt.CursorShape.SizeHorCursor)
         self._install_shortcuts()
         QTimer.singleShot(0, self._position_editor_overlays)
 
@@ -663,10 +802,12 @@ class NotesWorkspace(QWidget):
             text = prompt_text
         else:
             cursor = self.editor.textCursor()
-            if cursor.hasSelection():
+            if self._webview_preview:
+                document = QTextDocument()
+                document.setMarkdown(self.markdown_content())
+                text = document.toPlainText()
+            elif cursor.hasSelection():
                 text = cursor.selectedText().replace("\u2029", "\n").replace("\u2028", "\n")
-            elif self._rich_mode:
-                text = self.editor.toPlainText()
             else:
                 document = QTextDocument()
                 document.setMarkdown(self.editor.toPlainText())
@@ -794,6 +935,8 @@ class NotesWorkspace(QWidget):
 
     def markdown_content(self) -> str:
         """Return the note as Markdown, regardless of the active editor mode."""
+        if self._webview_preview:
+            return self._webview_markdown
         if self._rich_mode:
             return self.editor.toMarkdown()
         return self.editor.toPlainText()
@@ -804,72 +947,173 @@ class NotesWorkspace(QWidget):
             self.editor.setMarkdown(markdown)
         else:
             self.editor.setPlainText(markdown)
+        if self._webview_preview:
+            self._webview_markdown = markdown
+        self._queue_math_preview()
 
-        # Reapply after replacing the QTextDocument. The previous document's
-        # frame format is not assumed to survive setMarkdown()/setPlainText().
+        # Reapply the presentation-only buffer after replacing the document.
         self._position_ai_composer()
         QTimer.singleShot(0, self._position_ai_composer)
 
     def set_rich_mode(self, enabled: bool):
-        """Toggle between raw Markdown source and formatted rich-text editing."""
+        """Toggle editable formatted text while keeping Markdown as the source."""
         enabled = bool(enabled)
 
         if enabled == self._rich_mode:
             return
 
-        # Capture the current document before changing its representation.
         markdown = self.markdown_content()
         cursor_position = self.editor.textCursor().position()
-
         self._loading = True
         try:
             self._rich_mode = enabled
-
             if enabled:
                 self.editor.setMarkdown(markdown)
             else:
-                # toMarkdown() is the canonical source for the rich document.
                 self.editor.setPlainText(markdown)
             cursor = self.editor.textCursor()
-            cursor_position = min(
-                cursor_position,
-                max(0, self.editor.document().characterCount() - 1)
-            )
-            cursor.setPosition(cursor_position)
+            cursor.setPosition(min(cursor_position, max(0, self.editor.document().characterCount() - 1)))
             self.editor.setTextCursor(cursor)
+            if enabled:
+                self._queue_math_preview()
 
         finally:
             self._loading = False
 
-        # Rich/Markdown conversion can replace the document layout. Reapply
-        # the dynamic scroll buffer without marking the note as edited.
+        # Reapply the dynamic scroll buffer without marking the note as edited.
         self._position_ai_composer()
         QTimer.singleShot(0, self._position_ai_composer)
+        self.editor.setFocus()
+
+    def set_webview_preview(self, enabled: bool):
+        """Swap the editor canvas for a read-only rendered Markdown/KaTeX view."""
+        enabled = bool(enabled)
+        if enabled == self._webview_preview:
+            return
+
+        if enabled:
+            self._webview_markdown = self.markdown_content()
+            self._webview_preview = True
+            self.editor.setReadOnly(True)
+            self.editor.hide()
+            self.math_preview.show()
+            self.editor_scroll_controls.hide()
+            for action in self._editing_actions:
+                action.setEnabled(False)
+            self._queue_math_preview()
+            return
+
+        markdown = self._webview_markdown
+        self._webview_preview = False
+        self._loading = True
+        try:
+            if self._rich_mode:
+                self.editor.setMarkdown(markdown)
+            else:
+                self.editor.setPlainText(markdown)
+        finally:
+            self._loading = False
+        self._webview_markdown = ""
+        self.math_preview.hide()
+        self.editor.setReadOnly(False)
+        self.editor.show()
+        self.editor_scroll_controls.show()
+        for action in self._editing_actions:
+            action.setEnabled(True)
+        self.editor.setFocus()
+        self._position_editor_overlays()
+
+    def _math_preview_loaded(self, success: bool):
+        self._math_preview_ready = bool(success)
+        if success:
+            self._queue_math_preview()
+
+    def _queue_math_preview(self, *_args):
+        if not hasattr(self, "math_preview") or not self._webview_preview:
+            return
+        if not hasattr(self, "_math_preview_timer"):
+            self._math_preview_timer = QTimer(self)
+            self._math_preview_timer.setSingleShot(True)
+            self._math_preview_timer.setInterval(180)
+            self._math_preview_timer.timeout.connect(self._render_math_preview)
+        self._math_preview_timer.start()
+
+    def _render_math_preview(self):
+        if not getattr(self, "_math_preview_ready", False):
+            return
+        import json
+        markdown_html = render_markdown(self.markdown_content())
+        script = "renderNote(" + json.dumps(markdown_html) + "," + json.dumps(
+            "dark" if self._math_preview_dark else "light"
+        ) + ")"
+        self.math_preview.page().runJavaScript(script)
+
+    def set_math_preview_dark(self, dark: bool):
+        self._math_preview_dark = bool(dark)
+        self._queue_math_preview()
+
+    def insert_math(self):
+        """Insert a Markdown math span/block at the current editor cursor."""
+        if self._webview_preview:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Insert math")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("LaTeX formula"))
+        formula = QPlainTextEdit(dialog)
+        formula.setPlaceholderText(r"Example: \frac{-b \pm \sqrt{b^2-4ac}}{2a}")
+        formula.setMinimumSize(460, 140)
+        layout.addWidget(formula)
+        display = QCheckBox("Display equation on its own line", dialog)
+        display.setChecked(True)
+        layout.addWidget(display)
+        buttons = QHBoxLayout(); buttons.addStretch(1)
+        cancel = SquircleButton("Cancel", theme=self._button_theme, parent=dialog)
+        insert = SquircleButton("Insert", theme=self._button_theme, parent=dialog)
+        cancel.clicked.connect(dialog.reject); insert.clicked.connect(dialog.accept)
+        buttons.addWidget(cancel); buttons.addWidget(insert)
+        layout.addLayout(buttons)
+        self._install_dialog_scrollbars(dialog)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        value = formula.toPlainText().strip()
+        if not value:
+            return
+        source = f"$$\n{value}\n$$" if display.isChecked() else f"${value}$"
+        cursor = self.editor.textCursor()
+        if display.isChecked():
+            before = "" if cursor.atBlockStart() else "\n"
+            after = "\n" if cursor.atBlockEnd() else "\n"
+            source = before + source + after
+        cursor.insertText(source)
+        self.editor.setTextCursor(cursor)
         self.editor.setFocus()
 
         # A presentation change is not a content edit.
         self._update_status()
 
     def _append_markdown(self, markdown: str):
-        """Append Markdown while respecting the active editor mode."""
+        """Append source Markdown without interpreting or rewriting it."""
+        if self._webview_preview:
+            self._webview_markdown += markdown
+            self._queue_math_preview()
+            self._changed()
+            self._schedule_scroll_to_visual_bottom()
+            return
+        cursor = self.editor.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
         if self._rich_mode:
-            cursor = self.editor.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.End)
             cursor.insertMarkdown(markdown)
-            self.editor.setTextCursor(cursor)
         else:
-            current = self.editor.toPlainText()
-            self.editor.setPlainText(current + markdown)
-            cursor = self.editor.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.End)
-            self.editor.setTextCursor(cursor)
+            cursor.insertText(markdown)
+        self.editor.setTextCursor(cursor)
 
         # Prompt/response insertion should follow the newly expanded document,
         # including the Composer-sized trailing scroll buffer.
         self._schedule_scroll_to_visual_bottom()
 
     def append_ai_turn(self, prompt: str, response: str | None = None):
-        """Append a separated AI turn in either Markdown or Rich Mode."""
+        """Append a separated AI turn to the Markdown source editor."""
         if not self.current:
             return
 
@@ -962,18 +1206,11 @@ class NotesWorkspace(QWidget):
     def refresh_list(self, select_id: str | None = None):
         if isinstance(select_id, bool): select_id = None
         selected = select_id or (self.current.id if self.current else None)
-        self.list.blockSignals(True); self.list.clear()
-        filtered = search_notes(self.notes, self.search.text())
-        for n in filtered:
-            if n.trashed: continue
-            prefix = "★ " if n.pinned else ""
-            suffix = "  · archived" if n.archived else ""
-            item = QListWidgetItem(prefix + n.title + suffix); item.setData(Qt.ItemDataRole.UserRole, n.id)
-            item.setToolTip(n.content[:300]); self.list.addItem(item)
-            if n.id == selected: self.list.setCurrentItem(item)
-        self.list.blockSignals(False)
-        if self.list.currentItem() is None and self.list.count(): self.list.setCurrentRow(0)
-        elif not self.list.count(): self._show_empty()
+        self.note_panel.reload()
+        if selected:
+            self.note_panel.select(selected, scroll=False)
+        elif not self.note_panel.visible_ids():
+            self._show_empty()
 
     def _show_note_context_menu(self, position):
         """Show note-specific actions for the item under the pointer."""
@@ -1019,11 +1256,11 @@ class NotesWorkspace(QWidget):
             self._open_note_by_id(item.data(Qt.ItemDataRole.UserRole))
 
     def _open_note_by_id(self, note_id):
-        for row in range(self.list.count()):
-            item = self.list.item(row)
-            if item.data(Qt.ItemDataRole.UserRole) == note_id:
-                self.list.setCurrentItem(item)
-                return
+        if self.note_panel.proxy.index_for_id(note_id).isValid():
+            self.note_panel.select(note_id)
+        elif any(note.id == note_id for note in self.store.list_notes(include_trashed=True)):
+            self.note_panel.set_scope(Scope.all())
+            self.note_panel.select(note_id)
 
     def _rename_note_by_id(self, note_id):
         if not self.save_current():
@@ -1132,15 +1369,15 @@ class NotesWorkspace(QWidget):
             self.current = None
         self.reload(self.current.id if self.current else None)
         if was_current:
-            selected = self.list.currentItem()
-            if selected is not None:
-                self._select_item(selected)
+            selected = self.note_panel.current_id()
+            if selected:
+                self._select_panel_note(selected)
             else:
                 self._show_empty()
 
-    def _select_item(self, current, previous=None):
-        if current is None: return
-        nid = current.data(Qt.ItemDataRole.UserRole)
+    def _select_panel_note(self, nid):
+        if not nid:
+            return
         if self.current and self.current.id == nid: return
         if not self.save_current(): return
         try: note = self.store.get(nid)
@@ -1149,9 +1386,53 @@ class NotesWorkspace(QWidget):
         self.title_edit.setText(note.title); self._load_editor_markdown(note.content)
         self._loading = False; self._dirty = False; self._update_status()
 
+    def _panel_note_created(self, note_id):
+        self.notes = self.store.list_notes()
+        self._open_note_by_id(note_id)
+
+    def _panel_notes_changed(self):
+        self.notes = self.store.list_notes()
+        self.note_panel.reload()
+
+    def _panel_note_renamed(self, note_id, title):
+        self.notes = self.store.list_notes()
+        if self.current and self.current.id == note_id:
+            self._loading = True
+            self.title_edit.setText(title)
+            self._loading = False
+            try:
+                self.current = self.store.get(note_id)
+            except StoreError:
+                pass
+
+    def _panel_action_requested(self, action, note_ids):
+        if action is ActionId.TAG:
+            tag, ok = QInputDialog.getText(self, "Add Tags", "Tags (comma-separated):")
+            if not ok:
+                return
+            for note_id in note_ids:
+                try:
+                    note = self.store.get(note_id)
+                    note.tags = sorted(set(note.tags) | {part.strip().lstrip("#") for part in tag.split(",") if part.strip()})
+                    self.store.save(note)
+                except StoreError as exc:
+                    QMessageBox.warning(self, "Tag notes", str(exc))
+            self._panel_notes_changed()
+
+    def _toggle_trash_scope(self):
+        if self.note_panel.scope.kind is ScopeKind.TRASH:
+            self.note_panel.set_scope(Scope.all())
+            self.trash_btn.setText("Trash")
+        else:
+            self.note_panel.set_scope(Scope.trash())
+            self.trash_btn.setText("Notes")
+
     def _show_empty(self):
         self.current = None; self._loading = True
         self.title_edit.clear(); self.editor.clear(); self._loading = False
+        if self._webview_preview:
+            self._webview_markdown = ""
+            self._queue_math_preview()
     def _changed(self, *_):
         if self._loading or not self.current: return
         self._dirty = True; self._timer.start()
@@ -1169,7 +1450,9 @@ class NotesWorkspace(QWidget):
                 self.current = self.store.get(self.current.id); self._loading = True; self.title_edit.setText(self.current.title); self._load_editor_markdown(self.current.content); self._loading = False; self._dirty = False
             return False
         except StoreError as exc: QMessageBox.critical(self, "Save failed", str(exc)); return False
-        self._dirty = False; self.notes = self.store.list_notes(); self._update_status(); self.noteChanged.emit(self.current.id); return True
+        self._dirty = False; self.notes = self.store.list_notes()
+        self.note_panel.reload()
+        self._update_status(); self.noteChanged.emit(self.current.id); return True
 
     def _update_status(self):
         """Stats are intentionally not rendered persistently in the editor."""
@@ -1210,10 +1493,12 @@ class NotesWorkspace(QWidget):
             row.addWidget(name, 1)
             row.addWidget(result)
             layout.addLayout(row)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(dialog.reject)
-        buttons.accepted.connect(dialog.accept)
-        layout.addWidget(buttons)
+        buttons = QHBoxLayout(); buttons.addStretch(1)
+        close_button = SquircleButton("Close", theme=self._button_theme, parent=dialog)
+        close_button.clicked.connect(dialog.accept)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+        self._install_dialog_scrollbars(dialog)
         dialog.exec()
 
     def new_note(self, template: str | None = None):

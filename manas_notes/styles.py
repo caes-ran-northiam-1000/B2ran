@@ -19,13 +19,31 @@ def stylesheet(dark: bool = False) -> str:
     composer_border = _rgba(p["border"], 205)
     return f"""
     QWidget {{ background: {p['bg']}; color: {p['text']}; font-size: 13px; }}
-    QLineEdit, QPlainTextEdit, QTextEdit, QListWidget, QComboBox {{ background: {p['panel']}; border: 1px solid {p['border']}; border-radius: 6px; padding: 7px; selection-background-color: {p['selection']}; }}
-    QPushButton {{ background: {p['panel']}; border: 1px solid {p['border']}; border-radius: 6px; padding: 7px 11px; }}
+    SquircleLabel {{ background: transparent; }}
+    QDialog {{ background: {p['bg']}; border: 1px solid {p['border']}; border-radius: 22px; }}
+    QGroupBox {{ background: {p['panel']}; border: 1px solid {p['border']}; border-radius: 16px; margin-top: 14px; padding: 18px 12px 12px; font-weight: 600; }}
+    QGroupBox::title {{ subcontrol-origin: margin; left: 14px; padding: 0 6px; color: {p['muted']}; }}
+    QLineEdit, QPlainTextEdit, QTextEdit, QListWidget {{ background: {p['panel']}; border: 1px solid {p['border']}; border-radius: 12px; padding: 8px; selection-background-color: {p['selection']}; }}
+    QComboBox, QSpinBox, QDoubleSpinBox {{ background: {p['panel']}; border: 1px solid {p['border']}; border-radius: 14px; padding: 8px 12px; min-height: 22px; selection-background-color: {p['selection']}; }}
+    QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: right center; width: 30px; border: 0; background: transparent; }}
+    QPushButton {{ background: {p['panel']}; border: 1px solid {p['border']}; border-radius: 13px; padding: 8px 13px; }}
     QPushButton:hover {{ border-color: {p['accent']}; }}
     QListWidget::item {{ padding: 8px; border-radius: 5px; }}
     QListWidget::item:selected {{ background: {p['selection']}; color: {p['text']}; }}
     QToolBar {{ border: 0; spacing: 5px; }}
     QStatusBar {{ color: {p['muted']}; }}
+    /* Native dialogs and popup views use this pill fallback; the main scroll
+       areas replace it with the animated PillScrollBar widget. */
+    QScrollBar:vertical {{ background: transparent; width: 14px; margin: 2px 0; border: none; }}
+    QScrollBar::handle:vertical {{ background: {_rgba(p['muted'], 95)}; min-height: 32px; border: none; border-radius: 7px; }}
+    QScrollBar::handle:vertical:hover {{ background: {_rgba(p['muted'], 160)}; }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; }}
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+    QScrollBar:horizontal {{ background: transparent; height: 14px; margin: 0 2px; border: none; }}
+    QScrollBar::handle:horizontal {{ background: {_rgba(p['muted'], 95)}; min-width: 32px; border: none; border-radius: 7px; }}
+    QScrollBar::handle:horizontal:hover {{ background: {_rgba(p['muted'], 160)}; }}
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; border: none; }}
+    QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: transparent; }}
     /* The editor stage and non-interactive overlay host must never paint a footer. */
     QWidget#noteEditorContainer {{ background: transparent; border: none; }}
     QWidget#editorOverlayLayer {{ background: transparent; border: none; }}
@@ -46,7 +64,7 @@ def stylesheet(dark: bool = False) -> str:
         border: 1px solid {composer_border};
         border-radius: 18px;
     }}
-    QLabel#aiComposerTitle {{
+    SquircleLabel#aiComposerTitle {{
         background: transparent;
         border: 0;
         color: {p['muted']};
@@ -71,86 +89,14 @@ def stylesheet(dark: bool = False) -> str:
         border: 0;
         padding: 0;
     }}
-    QLabel#aiComposerMessage {{
+    SquircleLabel#aiComposerMessage {{
         background: transparent;
         border: 0;
         color: {p['muted']};
         padding: 2px 4px;
     }}
-    QLabel#aiComposerMessage[error="true"] {{
+    SquircleLabel#aiComposerMessage[error="true"] {{
         color: #c04444;
-    }}
-
-    /* Global pill scrollbars */
-
-    QScrollBar:vertical {{
-        background: transparent;
-        width: 10px;
-        margin: 8px 3px;
-        border: none;
-    }}
-
-    QScrollBar::handle:vertical {{
-        background: {_rgba(p['muted'], 105)};
-        min-height: 40px;
-        border: none;
-        border-radius: 5px;
-    }}
-
-    QScrollBar::handle:vertical:hover {{
-        background: {_rgba(p['muted'], 175)};
-    }}
-
-    QScrollBar::handle:vertical:pressed {{
-        background: {_rgba(p['accent'], 205)};
-    }}
-
-    QScrollBar::add-line:vertical,
-    QScrollBar::sub-line:vertical {{
-        height: 0px;
-        border: none;
-        background: transparent;
-    }}
-
-    QScrollBar::add-page:vertical,
-    QScrollBar::sub-page:vertical {{
-        background: transparent;
-        border: none;
-    }}
-
-    QScrollBar:horizontal {{
-        background: transparent;
-        height: 10px;
-        margin: 3px 8px;
-        border: none;
-    }}
-
-    QScrollBar::handle:horizontal {{
-        background: {_rgba(p['muted'], 105)};
-        min-width: 40px;
-        border: none;
-        border-radius: 5px;
-    }}
-
-    QScrollBar::handle:horizontal:hover {{
-        background: {_rgba(p['muted'], 175)};
-    }}
-
-    QScrollBar::handle:horizontal:pressed {{
-        background: {_rgba(p['accent'], 205)};
-    }}
-
-    QScrollBar::add-line:horizontal,
-    QScrollBar::sub-line:horizontal {{
-        width: 0px;
-        border: none;
-        background: transparent;
-    }}
-
-    QScrollBar::add-page:horizontal,
-    QScrollBar::sub-page:horizontal {{
-        background: transparent;
-        border: none;
     }}
 
     /* Rounded, theme-aware native menus */
@@ -208,15 +154,16 @@ def stylesheet(dark: bool = False) -> str:
         background: {p['panel']};
         color: {p['text']};
         border: 1px solid {p['border']};
+        border-radius: 14px;
         selection-background-color: {p['selection']};
         outline: none;
-        padding: 4px;
+        padding: 7px;
     }}
 
     QComboBox QAbstractItemView::item {{
         min-height: 26px;
         padding: 5px 8px;
-        border-radius: 6px;
+        border-radius: 10px;
     }}
 
     QComboBox QAbstractItemView::item:hover {{
